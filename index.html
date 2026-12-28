@@ -29,6 +29,9 @@
   .frog { position: relative; width: clamp(236px, 36.7vw, 330px); aspect-ratio: 1 / 1.2; margin: 0 auto; }
   .frog img { position: absolute; top: 0; left: 0; width: 100%; height: auto; }
   .ripples { position: absolute; left: 50%; top: 65%; width: 485%; transform: translate(-50%, -50%); fill: none; stroke: #fff; stroke-width: 3; }
+  .water { position: absolute; top: 0; left: 0; width: 100%; height: 100%; visibility: hidden; }
+  .pond.live .water { visibility: visible; }
+  .pond.live .ripples, .pond.live.mirrored .reflection { visibility: hidden; }
   .shore { position: absolute; left: 0; bottom: -1px; width: 100%; height: clamp(20px, 4.9vw, 44px); fill: var(--sand); }
 
   main { display: flex; flex-direction: column; align-items: center; gap: clamp(20px, 2.9vw, 26px); padding: clamp(8px, 1.3vw, 12px) 24px clamp(20px, 3.6vw, 32px); }
@@ -50,6 +53,7 @@
 </head>
 <body>
 <header class="pond">
+  <canvas class="water" aria-hidden="true"></canvas>
   <div class="frog">
     <svg class="ripples" viewBox="0 0 1600 500" aria-hidden="true">
       <ellipse cx="800" cy="250" rx="205" ry="55" stroke-opacity=".5"/>
@@ -58,7 +62,7 @@
       <ellipse cx="800" cy="250" rx="480" ry="130" stroke-opacity=".17"/>
       <ellipse cx="800" cy="250" rx="640" ry="173" stroke-opacity=".1"/>
     </svg>
-    <img src="assets/frog-reflection.webp" width="960" height="1300" alt="">
+    <img class="reflection" src="assets/frog-reflection.webp" width="960" height="1300" alt="">
     <img src="assets/frog-lily-pad.svg" width="960" height="960" alt="A small gold frog in a crown, sitting on a lily pad">
   </div>
   <svg class="shore" viewBox="0 0 1280 44" preserveAspectRatio="none" aria-hidden="true"><path d="M0 22C110 2 210 2 320 22S530 42 640 22 850 2 960 22 1170 42 1280 22V44H0Z"/></svg>
@@ -80,5 +84,112 @@
   </nav>
   <a class="email" href="mailto:goldfroggames@gmail.com">goldfroggames@gmail.com</a>
 </main>
+<script>
+(() => {
+  const SPACING = 105;
+  const SPEED = 34;
+  const BEND = 5.5;
+
+  const pond = document.querySelector('.pond');
+  const frog = pond.querySelector('.frog');
+  const reflection = pond.querySelector('.reflection');
+  const canvas = pond.querySelector('.water');
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const gl = canvas.getContext('webgl2');
+  if (!gl) return;
+
+  const vertex = `#version 300 es
+    in vec2 corner;
+    void main() { gl_Position = vec4(corner, 0, 1); }`;
+
+  const fragment = `#version 300 es
+    precision highp float;
+    uniform float height, unit, shift, spacing, bend, mirrored;
+    uniform vec2 center;
+    uniform sampler2D reflection;
+    out vec4 color;
+    const float TILT = 0.27; // ripples are circles seen at an angle
+
+    void main() {
+      vec2 p = (vec2(gl_FragCoord.x, height - gl_FragCoord.y) - center) / unit;
+      vec2 q = vec2(p.x, p.y / TILT);
+      float r = max(length(q), 1.0);
+      float strength = smoothstep(130.0, 200.0, r) * pow(205.0 / max(r, 205.0), 1.4) * (1.0 - smoothstep(520.0, 800.0, r));
+
+      float wave = (r - shift) / spacing;
+      float offset = (wave - round(wave)) * spacing / length(vec2(q.x, q.y / TILT) / r);
+      float line = 0.5 * strength * clamp((1.5 - abs(offset)) * unit + 0.5, 0.0, 1.0);
+
+      float slope = sin(wave * 6.2831853) * smoothstep(110.0, 260.0, r) * (1.0 - smoothstep(520.0, 800.0, r));
+      vec2 uv = (p + vec2(1.0, 0.6 * q.y / r) * slope * bend + vec2(165.0, 257.4)) / vec2(330.0, 446.875);
+      vec2 inside = clamp((0.5 - abs(uv - 0.5)) * vec2(330.0, 446.875) * unit, 0.0, 1.0); // stops edge pixels smearing outwards
+      vec4 mirror = texture(reflection, uv) * inside.x * inside.y * mirrored;
+
+      color = mirror + vec4(line) * (1.0 - mirror.a);
+    }`;
+
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+  gl.useProgram(program);
+  const uniform = (name) => gl.getUniformLocation(program, name);
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const corner = gl.getAttribLocation(program, 'corner');
+  gl.enableVertexAttribArray(corner);
+  gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform1f(uniform('spacing'), SPACING);
+  gl.uniform1f(uniform('bend'), BEND);
+  const height = uniform('height'), unit = uniform('unit'), center = uniform('center'), shift = uniform('shift');
+
+  const resize = () => {
+    const scale = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = Math.round(pond.clientWidth * scale);
+    canvas.height = Math.round(pond.clientHeight * scale);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniform1f(height, canvas.height);
+    gl.uniform1f(unit, frog.offsetWidth / 330 * scale);
+    gl.uniform2f(center, (frog.offsetLeft + frog.offsetWidth / 2) * scale, (frog.offsetTop + frog.offsetHeight * 0.65) * scale);
+  };
+
+  let running = false, resized = true;
+  const draw = (now) => {
+    running = !still.matches && !gl.isContextLost();
+    pond.classList.toggle('live', running);
+    if (!running) return;
+    if (resized) resize();
+    resized = false;
+    gl.uniform1f(shift, now / 1000 * SPEED % SPACING);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    requestAnimationFrame(draw);
+  };
+  const start = () => { if (!running) requestAnimationFrame(draw); };
+
+  reflection.decode().then(() => {
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, reflection);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.uniform1f(uniform('mirrored'), 1);
+    pond.classList.add('mirrored');
+  }).catch(() => {
+    // Browsers block this texture when the page is opened as a local file; the ripples still run without it.
+  }).then(() => {
+    new ResizeObserver(() => { resized = true; }).observe(pond);
+    still.addEventListener('change', start);
+    start();
+  });
+})();
+</script>
 </body>
 </html>
